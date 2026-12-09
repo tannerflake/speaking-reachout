@@ -52,6 +52,12 @@ import type { Contact, Outreach } from "@/lib/types";
 type Db = SupabaseClient<any, any, any>;
 
 /**
+ * A due follow-up this many business days late (Mon-Fri, America/New_York,
+ * see businessDaysLate) jumps ahead of first emails in the send queue.
+ */
+const OVERDUE_BUSINESS_DAYS = 5;
+
+/**
  * Send one outreach row and record the result: status, Gmail IDs, lead
  * auto-advance to reached_out, activity log, and the follow-up sequence.
  * This is the single send path; approveAndSend, sendAllDrafts, and the queue
@@ -801,9 +807,9 @@ export async function runSendTick(db: Db, opts: { maxSends?: number } = {}): Pro
 
     // Priority order for this tick (one send per tick; the first candidate that
     // passes the pacing checks goes out):
-    //  1. Overdue follow-ups: due and 3+ business days late (Mon-Fri days after
-    //     the due day through today, America/New_York; holidays not skipped).
-    //     Oldest first.
+    //  1. Overdue follow-ups: due and 5+ (OVERDUE_BUSINESS_DAYS) business days
+    //     late (Mon-Fri days after the due day through today, America/New_York;
+    //     holidays not skipped). Oldest first.
     //  2. Every queued first email by scheduled_for, INCLUDING future slots:
     //     a first email planned for a later day is pulled forward when today has
     //     unused budget. Pulled-forward items get the same sendNowVerdict checks
@@ -815,7 +821,7 @@ export async function runSendTick(db: Db, opts: { maxSends?: number } = {}): Pro
     //     in the thread has passed (cadence guard). Same pulled-forward rules.
     // Follow-ups may send Sat/Sun 9am-5pm recipient time; first emails never do
     // (a pulled one fails the window and stays put; a due one is re-slotted to
-    // a weekday). The 3-business-day overdue rule still counts Mon-Fri only;
+    // a weekday). The 5-business-day overdue rule still counts Mon-Fri only;
     // weekend sends just happen in class 3.
     // A due follow-up held by capacity (daily cap, org cap, org spacing) while
     // inside the recipient's window is NOT moved to a new slot: moving it would
@@ -825,7 +831,7 @@ export async function runSendTick(db: Db, opts: { maxSends?: number } = {}): Pro
       ...((laterRes.data ?? []) as unknown as Row[]).map(toItem("outreach", false)),
       ...((seqRes.data ?? []) as unknown as Row[]).map(toItem("followup", false)),
     ].sort(byDue);
-    const isOverdue = (i: DueItem) => businessDaysLate(Date.parse(i.due), nowMs) >= 3;
+    const isOverdue = (i: DueItem) => businessDaysLate(Date.parse(i.due), nowMs) >= OVERDUE_BUSINESS_DAYS;
     const due = [
       ...followups.filter(isOverdue),
       ...firsts,
