@@ -565,6 +565,7 @@ export async function getScannedReplyIds(): Promise<Set<string>> {
     const { data, error } = await admin
       .from("reply_scan_messages")
       .select("gmail_message_id")
+      .order("gmail_message_id", { ascending: true })
       .range(from, from + pageSize - 1);
     if (error || !data || data.length === 0) break;
     for (const row of data)

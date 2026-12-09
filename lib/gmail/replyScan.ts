@@ -5,7 +5,7 @@ import { getScannedReplyIds } from "@/lib/data";
 import { GmailReadScopeMissingError, ingestMessages } from "@/lib/gmail/ingest";
 import { GmailNotConnectedError } from "@/lib/gmail/send";
 import { classifyReply, type ReplyClassification } from "@/lib/claude/replyClassify";
-import { isAutomatedMessage } from "@/lib/outreach/guard";
+import { isAutomatedMessage, selectAll } from "@/lib/outreach/guard";
 import { stopFollowupsForOrganization } from "@/lib/followups/stop";
 import { classifyBounce } from "@/lib/gmail/bounce";
 import { markAddressBounced } from "@/lib/contacts/deliverability";
@@ -164,16 +164,6 @@ export async function scanInboxForReplies(admin: Admin): Promise<ScanSummary> {
   try {
     // 1. Everything we've sent: Gmail thread -> outreach, contact email ->
     //    outreach, and org domain -> leads.
-    const { data: outreachRows, error: outreachErr } = await admin
-      .from("outreach")
-      .select(
-        "id, lead_id, sent_at, gmail_thread_id, contact:contacts(email), lead:leads(id, name, status)",
-      )
-      .eq("status", "sent")
-      .eq("sequence_step", 0) // follow-ups share the thread; track by the original
-      .order("sent_at", { ascending: true });
-    if (outreachErr) return { error: outreachErr.message };
-
     type OutreachRow = {
       id: string;
       lead_id: string;
@@ -186,11 +176,43 @@ export async function scanInboxForReplies(admin: Admin): Promise<ScanSummary> {
         | null;
     };
 
+    // Paged (PostgREST caps a select at the project's max rows, 1000): an
+    // unpaged read silently dropped every org first emailed after the oldest
+    // 1000 sends. Paged by id for stable ranges, then sorted by sent_at here
+    // because firstSentAt below relies on oldest-first order.
+    let outreachRows: OutreachRow[];
+    try {
+      outreachRows = await selectAll<OutreachRow>(() =>
+        admin
+          .from("outreach")
+          .select(
+            "id, lead_id, sent_at, gmail_thread_id, contact:contacts(email), lead:leads(id, name, status)",
+          )
+          .eq("status", "sent")
+          .eq("sequence_step", 0), // follow-ups share the thread; track by the original
+      );
+    } catch (e) {
+      return { error: e instanceof Error ? e.message : "Could not load sent outreach." };
+    }
+    // Same order Postgres gave for ORDER BY sent_at ASC: nulls last. Sort is
+    // stable, so ties keep id order.
+    outreachRows.sort((a, b) =>
+      a.sent_at === b.sent_at
+        ? 0
+        : a.sent_at === null
+          ? 1
+          : b.sent_at === null
+            ? -1
+            : a.sent_at < b.sent_at
+              ? -1
+              : 1,
+    );
+
     const leads = new Map<string, TrackedLead>();
     const threads = new Map<string, TrackedThread>();
     const byContact = new Map<string, TrackedThread>();
     const byDomain = new Map<string, Set<string>>(); // domain -> lead ids
-    for (const row of (outreachRows ?? []) as unknown as OutreachRow[]) {
+    for (const row of outreachRows) {
       const l = one(row.lead);
       if (!l) continue;
       let lead = leads.get(l.id);
