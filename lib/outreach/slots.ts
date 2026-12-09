@@ -118,7 +118,8 @@ export function reservationsOf(
 
 /**
  * Pick a slot and record it in the in-memory ledger so the next allocation in
- * the same batch sees it. The caller writes it to the row.
+ * the same batch sees it. The caller writes it to the row. Follow-ups may land
+ * on Sat/Sun; first emails ("outreach") stay on weekdays.
  */
 export function takeSlot(
   ledger: SendLedger,
@@ -127,7 +128,7 @@ export function takeSlot(
 ): number {
   const orgKeys = orgKeysFor(item.leadId, item.email);
   const at = allocateSlot(
-    { earliest, tz: item.tz, orgKeys },
+    { earliest, tz: item.tz, orgKeys, weekends: item.kind === "followup" },
     reservationsOf(ledger, { kind: item.kind, id: item.id }),
   );
   ledger.planned = ledger.planned.filter((p) => !(p.kind === item.kind && p.id === item.id));

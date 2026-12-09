@@ -15,7 +15,15 @@ import {
   verifyContactIfPossible,
 } from "@/lib/contacts/deliverability";
 import { attachOnePager, plainEmailProblem } from "@/lib/outreach/plainEmail";
-import { businessDaysLate, dayKey, inSendWindow, sendNowVerdict } from "@/lib/outreach/schedule";
+import {
+  businessDaysLate,
+  dayKey,
+  inSendWindow,
+  SEND_RULES,
+  sendNowVerdict,
+  zonedParts,
+} from "@/lib/outreach/schedule";
+import { followupEarliest } from "@/lib/followups/cadence";
 import { contactIsOut, prettyDate, resumeEarliestMs } from "@/lib/followups/holiday";
 import { slotAfterHoliday } from "@/lib/followups/holidayApply";
 import {
@@ -358,7 +366,7 @@ export async function sendOutreachRow(
 // Nothing is sent the moment it is approved. Approving (one draft, a lead's
 // "send all", or the Leads page bulk send) puts each email in the queue with
 // a scheduled time picked by lib/outreach/schedule.ts: weekday business hours
-// in the recipient's time zone, 2-6 minutes between any two sends, hourly and
+// in the recipient's time zone (follow-ups also Sat/Sun 9-5), 2-6 minutes between any two sends, hourly and
 // daily caps, and colleagues at one organization at least 45 minutes apart.
 // A tick (runSendTick) runs every minute and sends at most one email.
 
@@ -627,13 +635,63 @@ type DueItem = {
   tz: string;
   /** A first email (sequence_step 0); otherwise a follow-up of some kind. */
   first: boolean;
-  /** A first email whose slot is still in the future, pulled forward. */
+  /** Not due yet (slot still in the future), pulled forward. */
   pulled: boolean;
 };
 
+type PulledSeqRow = {
+  id: string;
+  lead_id: string;
+  outreach_id: string | null;
+  steps_sent: number | null;
+  due: string;
+  contact: { email: string | null } | { email: string | null }[] | null;
+  lead:
+    | { location_region: string | null; location_country: string | null }
+    | { location_region: string | null; location_country: string | null }[]
+    | null;
+};
+
+/**
+ * Cadence guard for weekend pull-forward: keep only follow-ups whose normal
+ * gap (4/7/10 days) since the last email in the thread has already passed.
+ * Any lookup error drops them all; better late than early.
+ */
+async function cadenceReady(db: Db, rows: PulledSeqRow[], nowMs: number): Promise<PulledSeqRow[]> {
+  const roots = [...new Set(rows.map((r) => r.outreach_id).filter((v): v is string => Boolean(v)))];
+  const last = new Map<string, number>();
+  const note = (id: string | null, at: string | null) => {
+    if (!id || !at) return;
+    const t = Date.parse(at);
+    if (t > (last.get(id) ?? -Infinity)) last.set(id, t);
+  };
+  for (let i = 0; i < roots.length; i += 100) {
+    const chunk = roots.slice(i, i + 100);
+    const [rootRes, childRes] = await Promise.all([
+      db.from("outreach").select("id, sent_at").in("id", chunk),
+      db
+        .from("outreach")
+        .select("parent_outreach_id, sent_at")
+        .in("parent_outreach_id", chunk)
+        .eq("status", "sent"),
+    ]);
+    if (rootRes.error || childRes.error) return [];
+    for (const r of (rootRes.data ?? []) as Array<{ id: string; sent_at: string | null }>) note(r.id, r.sent_at);
+    for (const r of (childRes.data ?? []) as Array<{ parent_outreach_id: string | null; sent_at: string | null }>) {
+      note(r.parent_outreach_id, r.sent_at);
+    }
+  }
+  return rows.filter((r) => {
+    const lastAt = r.outreach_id ? last.get(r.outreach_id) : undefined;
+    if (lastAt === undefined) return false;
+    return nowMs >= followupEarliest(new Date(lastAt), (r.steps_sent ?? 0) + 1, tzOfLead(r.lead));
+  });
+}
+
 /**
  * One pass of the send queue: consider overdue follow-ups, then every queued
- * first email (due or not), then the other due follow-ups, and send AT MOST
+ * first email (due or not), then the other due follow-ups (on weekends, then
+ * future follow-ups whose cadence gap has passed), and send AT MOST
  * `maxSends` of them after checking the pacing rules against what has actually
  * gone out (see the ordering comment inside). Due items that can't go now
  * because of the clock (outside the recipient's hours; for first emails also a
@@ -707,6 +765,25 @@ export async function runSendTick(db: Db, opts: { maxSends?: number } = {}): Pro
     if (firstRes.error) throw new Error(firstRes.error.message);
     if (laterRes.error) throw new Error(laterRes.error.message);
     if (seqRes.error) throw new Error(seqRes.error.message);
+
+    // Weekend (New York calendar): queued future follow-ups may be pulled
+    // forward too, once their cadence gap has passed.
+    const nyWeekday = zonedParts(nowMs, SEND_RULES.capTimeZone).weekday;
+    let pulledSeqs: PulledSeqRow[] = [];
+    if (nyWeekday === 0 || nyWeekday === 6) {
+      const pulledRes = await db
+        .from("followup_sequences")
+        .select(
+          "id, lead_id, outreach_id, steps_sent, due:next_due_at, contact:contacts(email), lead:leads(location_region, location_country)",
+        )
+        .eq("status", "active")
+        .gt("next_due_at", nowIso)
+        .order("next_due_at", { ascending: true })
+        .limit(200);
+      if (pulledRes.error) throw new Error(pulledRes.error.message);
+      pulledSeqs = await cadenceReady(db, (pulledRes.data ?? []) as unknown as PulledSeqRow[], nowMs);
+    }
+
     const toItem = (kind: DueItem["kind"], first: boolean) => (r: Row): DueItem => {
       const contact = Array.isArray(r.contact) ? (r.contact[0] ?? null) : r.contact;
       return {
@@ -717,7 +794,7 @@ export async function runSendTick(db: Db, opts: { maxSends?: number } = {}): Pro
         email: contact?.email ?? null,
         tz: tzOfLead(r.lead),
         first,
-        pulled: first && Date.parse(r.due) > nowMs,
+        pulled: Date.parse(r.due) > nowMs,
       };
     };
     const byDue = (a: DueItem, b: DueItem) => a.due.localeCompare(b.due);
@@ -733,6 +810,13 @@ export async function runSendTick(db: Db, opts: { maxSends?: number } = {}): Pro
     //     (window, weekend, daily cap, org cap/spacing) but are never re-slotted
     //     when they can't go; they just keep their planned slot.
     //  3. The rest of the due follow-ups, oldest first.
+    //  4. Sat/Sun (New York) only: future follow-ups pulled forward, soonest
+    //     first, but only once their normal 4/7/10-day gap since the last email
+    //     in the thread has passed (cadence guard). Same pulled-forward rules.
+    // Follow-ups may send Sat/Sun 9am-5pm recipient time; first emails never do
+    // (a pulled one fails the window and stays put; a due one is re-slotted to
+    // a weekday). The 3-business-day overdue rule still counts Mon-Fri only;
+    // weekend sends just happen in class 3.
     // A due follow-up held by capacity (daily cap, org cap, org spacing) while
     // inside the recipient's window is NOT moved to a new slot: moving it would
     // reset its due time and it could never become "overdue" (starvation).
@@ -746,6 +830,7 @@ export async function runSendTick(db: Db, opts: { maxSends?: number } = {}): Pro
       ...followups.filter(isOverdue),
       ...firsts,
       ...followups.filter((i) => !isOverdue(i)),
+      ...pulledSeqs.map(toItem("followup", false)),
     ];
     if (due.length === 0) return { ...out, ...(await queueTail(db)) };
 
@@ -756,7 +841,8 @@ export async function runSendTick(db: Db, opts: { maxSends?: number } = {}): Pro
 
     for (const item of due) {
       const orgKeys = orgKeysFor(item.leadId, item.email);
-      const verdict = sendNowVerdict(Date.now(), item.tz, orgKeys, ledger.sent);
+      const win = item.first ? undefined : { weekends: true };
+      const verdict = sendNowVerdict(Date.now(), item.tz, orgKeys, ledger.sent, SEND_RULES, win);
 
       if (!verdict.ok) {
         // Not due yet: never rewrite a planned slot just because it can't go now.
@@ -766,7 +852,7 @@ export async function runSendTick(db: Db, opts: { maxSends?: number } = {}): Pro
           continue;
         }
         // Capacity hold on a due follow-up: leave it due so lateness accrues.
-        if (!item.first && inSendWindow(Date.now(), item.tz)) {
+        if (!item.first && inSendWindow(Date.now(), item.tz, SEND_RULES, win)) {
           out.waiting ??= verdict.reason;
           continue;
         }
@@ -853,13 +939,13 @@ async function claimItem(db: Db, item: DueItem, nowIso: string): Promise<boolean
     );
     return Boolean(data && data.length);
   }
-  const { data } = await createAdminClient()
+  const q = createAdminClient()
     .from("followup_sequences")
     .update({ next_due_at: later })
     .eq("id", item.id)
-    .eq("status", "active")
-    .lte("next_due_at", nowIso)
-    .select("id");
+    .eq("status", "active");
+  // A pulled-forward (weekend) follow-up is claimed while still in the future.
+  const { data } = await (item.pulled ? q.gt("next_due_at", nowIso) : q.lte("next_due_at", nowIso)).select("id");
   return Boolean(data && data.length);
 }
 

@@ -5,8 +5,10 @@
  * goes out on a slot chosen here, so the account looks like one person
  * working through their inbox, not a blast:
  *
- *   - Weekdays only, 8:30am to 4:30pm in the RECIPIENT's time zone (from the
- *     lead's location; US Eastern when unknown). US federal holidays skipped.
+ *   - Weekdays 8:30am to 4:30pm in the RECIPIENT's time zone (from the lead's
+ *     location; US Eastern when unknown). Follow-ups (weekends: true) may also
+ *     go Sat/Sun 9am to 5pm; first emails never do. US holidays skipped for
+ *     everything.
  *   - A randomized 2 to 6 minute gap between any two sends from the mailbox.
  *   - At most HOURLY_CAP sends in any 60 minutes and DAILY_CAP per day
  *     (counted on the US Eastern calendar day), first emails and follow-ups
@@ -23,6 +25,9 @@ export const SEND_RULES = {
   /** Local business window, minutes after midnight in the recipient's zone. */
   windowStartMin: 8 * 60 + 30,
   windowEndMin: 16 * 60 + 30,
+  /** Sat/Sun window, follow-ups only (recipient's zone). */
+  weekendStartMin: 9 * 60,
+  weekendEndMin: 17 * 60,
   minGapMs: 2 * 60_000,
   maxGapMs: 6 * 60_000,
   hourlyCap: 20,
@@ -188,30 +193,47 @@ function usHolidays(year: number): Set<string> {
   return s;
 }
 
-function isOffDay(p: ZonedParts): boolean {
-  if (p.weekday === 0 || p.weekday === 6) return true;
+function isWeekend(p: ZonedParts): boolean {
+  return p.weekday === 0 || p.weekday === 6;
+}
+
+function isHoliday(p: ZonedParts): boolean {
   return usHolidays(p.year).has(`${p.month}-${p.day}`);
 }
 
 // --- Business window -------------------------------------------------------------
 
-/** True when `t` is inside the recipient's weekday business window. */
-export function inSendWindow(t: number, tz: string, rules: SendRules = SEND_RULES): boolean {
-  const p = zonedParts(t, tz);
-  if (isOffDay(p)) return false;
-  const mins = p.hour * 60 + p.minute;
-  return mins >= rules.windowStartMin && mins < rules.windowEndMin;
+/** `weekends: true` = a follow-up, which may also go out on Sat/Sun. */
+export interface WindowOpts {
+  weekends?: boolean;
 }
 
-function windowOpen(p: Pick<ZonedParts, "year" | "month" | "day">, tz: string, rules: SendRules): number {
-  return zonedToUtc(
-    p.year,
-    p.month,
-    p.day,
-    Math.floor(rules.windowStartMin / 60),
-    rules.windowStartMin % 60,
-    tz,
-  );
+/**
+ * The local send window [start, end) in minutes for the day `p` falls on, or
+ * null when nothing goes out that day. Holidays are off for everyone.
+ */
+function dayWindow(p: ZonedParts, rules: SendRules, weekends: boolean): [number, number] | null {
+  if (isHoliday(p)) return null;
+  if (!isWeekend(p)) return [rules.windowStartMin, rules.windowEndMin];
+  return weekends ? [rules.weekendStartMin, rules.weekendEndMin] : null;
+}
+
+/** True when `t` is inside the recipient's send window for that day. */
+export function inSendWindow(
+  t: number,
+  tz: string,
+  rules: SendRules = SEND_RULES,
+  opts: WindowOpts = {},
+): boolean {
+  const p = zonedParts(t, tz);
+  const w = dayWindow(p, rules, Boolean(opts.weekends));
+  if (!w) return false;
+  const mins = p.hour * 60 + p.minute;
+  return mins >= w[0] && mins < w[1];
+}
+
+function windowOpen(p: Pick<ZonedParts, "year" | "month" | "day">, startMin: number, tz: string): number {
+  return zonedToUtc(p.year, p.month, p.day, Math.floor(startMin / 60), startMin % 60, tz);
 }
 
 /** Midnight at the start of the local day after the one `t` falls on. */
@@ -226,15 +248,21 @@ export function localDayStartAfter(t: number, days: number, tz: string): number 
   return zonedToUtc(p.year, p.month, p.day + days, 0, 0, tz);
 }
 
-/** Earliest instant at or after `t` that is inside the business window. */
-export function nextWindowTime(t: number, tz: string, rules: SendRules = SEND_RULES): number {
+/** Earliest instant at or after `t` that is inside the send window. */
+export function nextWindowTime(
+  t: number,
+  tz: string,
+  rules: SendRules = SEND_RULES,
+  opts: WindowOpts = {},
+): number {
   let cur = t;
   for (let i = 0; i < 30; i += 1) {
     const p = zonedParts(cur, tz);
     const mins = p.hour * 60 + p.minute;
-    if (!isOffDay(p)) {
-      if (mins < rules.windowStartMin) return windowOpen(p, tz, rules);
-      if (mins < rules.windowEndMin) return cur;
+    const w = dayWindow(p, rules, Boolean(opts.weekends));
+    if (w) {
+      if (mins < w[0]) return windowOpen(p, w[0], tz);
+      if (mins < w[1]) return cur;
     }
     cur = nextLocalDay(cur, tz);
   }
@@ -382,6 +410,8 @@ export interface SlotRequest {
   /** Recipient time zone. */
   tz: string;
   orgKeys: string[];
+  /** A follow-up: Sat/Sun slots allowed. */
+  weekends?: boolean;
 }
 
 function sameOrg(a: string[], b: string[]): boolean {
@@ -409,14 +439,15 @@ export function allocateSlot(
   const sorted = [...reservations].sort((a, b) => a.at - b.at);
   const gap = drawGapMs(rand, rules);
   const capDay = (t: number) => dayKey(t, rules.capTimeZone);
+  const win: WindowOpts = { weekends: req.weekends };
 
   let t = req.earliest;
   for (let guard = 0; guard < 5000; guard += 1) {
-    const opened = nextWindowTime(t, req.tz, rules);
+    const opened = nextWindowTime(t, req.tz, rules, win);
     if (opened !== t) {
       // Don't line every first send of the day up on 8:30:00 sharp.
       t = opened + Math.floor(rand() * 12 * 60_000);
-      if (!inSendWindow(t, req.tz, rules)) t = opened;
+      if (!inSendWindow(t, req.tz, rules, win)) t = opened;
     }
 
     const day = capDay(t);
@@ -494,9 +525,11 @@ export function sendNowVerdict(
   orgKeys: string[],
   sent: Reservation[],
   rules: SendRules = SEND_RULES,
+  opts: WindowOpts = {},
 ): SendVerdict {
-  if (!inSendWindow(now, tz, rules)) {
-    return { ok: false, action: "reschedule", reason: "Outside the recipient's weekday business hours." };
+  if (!inSendWindow(now, tz, rules, opts)) {
+    const hours = opts.weekends ? "sending hours" : "weekday business hours";
+    return { ok: false, action: "reschedule", reason: `Outside the recipient's ${hours}.` };
   }
   const day = dayKey(now, rules.capTimeZone);
   const today = sent.filter((r) => dayKey(r.at, rules.capTimeZone) === day);

@@ -154,7 +154,7 @@ Sign in with the operator account, then **Discover** your first batch of leads.
 Every initial outreach that is sent starts a follow-up sequence for that
 recipient: up to **three short nudges, sent as replies in the same Gmail
 thread**, on a widening cadence of roughly **day 4, day 11, and day 21**
-(weekends roll to Monday). The cadence lives in
+(follow-ups may go out on weekends, 9am-5pm). The cadence lives in
 [`lib/followups/cadence.ts`](lib/followups/cadence.ts) and reflects the
 consensus of cold-outreach benchmarks: most replies come from the first two
 follow-ups, each later touch earns fewer replies and more spam complaints, and
@@ -196,7 +196,9 @@ Apply `supabase/migrations/0020_followups.sql` before using this.
   "schedule all", and the Leads bulk "Prepare + Schedule" put each email in
   the queue with a `scheduled_for` slot:
   - weekdays (US holidays skipped), 8:30am-4:30pm in the recipient's time
-    zone (from the lead's location; US Eastern when unknown);
+    zone (from the lead's location; US Eastern when unknown); follow-ups
+    (never first emails) may also go Sat/Sun 9am-5pm, and on weekends the
+    tick pulls queued follow-ups forward once their cadence gap has passed;
   - a random 2-6 minute gap between any two sends from the mailbox, at most
     20 in any hour and 160 per (Eastern) day, first emails and follow-ups
     together;

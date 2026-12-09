@@ -662,7 +662,7 @@ export function LeadsView({
     ask(
       `${prepNotes.length ? `First ${prepNotes.join(", then ")}. Then send` : "Send"} every unsent draft on ${ids.length} lead${
         ids.length === 1 ? "" : "s"
-      }? Nothing goes out at once: each email is scheduled on weekday business hours in the recipient's time zone, a few minutes apart (about 20 an hour, 160 a day including follow-ups), with colleagues at the same organization at least 45 minutes apart and spread over up to two days. Unverified addresses are held back.`,
+      }? Nothing goes out at once: each email is scheduled on weekday business hours in the recipient's time zone (follow-ups may also go out on weekends, 9am to 5pm), a few minutes apart (about 20 an hour, 160 a day including follow-ups), with colleagues at the same organization at least 45 minutes apart and spread over up to two days. Unverified addresses are held back.`,
       () => {
         setMsg(null);
         markWorking(toFind, "preparing");

@@ -37,8 +37,8 @@ export function stepOfStatus(status: LeadStatus): number {
 /**
  * The earliest moment follow-up `step` may go out: the start of the local day
  * (recipient's time zone) `gap` days after the previous email. The send
- * schedule then picks a weekday business-hour slot on or after it, so a due
- * day that lands on a weekend rolls to Monday.
+ * schedule then picks a slot on or after it: weekday business hours, or
+ * Sat/Sun 9am-5pm (follow-ups may go out on weekends; holidays roll forward).
  */
 export function followupEarliest(previousSentAt: Date, step: number, tz: string): number {
   const gap = FOLLOWUP_GAP_DAYS[step] ?? FOLLOWUP_GAP_DAYS[MAX_FOLLOWUPS];
