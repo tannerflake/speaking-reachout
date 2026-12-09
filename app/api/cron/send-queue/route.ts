@@ -11,8 +11,9 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 120;
 
 /**
- * The send-queue tick. Sends AT MOST ONE email per call (a queued first email
- * or a follow-up whose slot has come), after the pacing rules in
+ * The send-queue tick. Sends AT MOST ONE email per call (a follow-up whose
+ * slot has come, or a queued first email, pulled forward when today has room;
+ * priority order in runSendTick), after the pacing rules in
  * lib/outreach/schedule.ts and every send-time safety check.
  *
  * Triggered every minute by Supabase pg_cron + pg_net (migration 0032): the

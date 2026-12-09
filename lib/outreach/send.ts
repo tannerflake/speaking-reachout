@@ -15,7 +15,7 @@ import {
   verifyContactIfPossible,
 } from "@/lib/contacts/deliverability";
 import { attachOnePager, plainEmailProblem } from "@/lib/outreach/plainEmail";
-import { dayKey, sendNowVerdict } from "@/lib/outreach/schedule";
+import { businessDaysLate, dayKey, inSendWindow, sendNowVerdict } from "@/lib/outreach/schedule";
 import { contactIsOut, prettyDate, resumeEarliestMs } from "@/lib/followups/holiday";
 import { slotAfterHoliday } from "@/lib/followups/holidayApply";
 import {
@@ -625,15 +625,20 @@ type DueItem = {
   due: string;
   email: string | null;
   tz: string;
+  /** A first email (sequence_step 0); otherwise a follow-up of some kind. */
+  first: boolean;
+  /** A first email whose slot is still in the future, pulled forward. */
+  pulled: boolean;
 };
 
 /**
- * One pass of the send queue: look at everything due (queued first emails and
- * follow-ups whose time has come) and send AT MOST `maxSends` of them, after
- * checking the pacing rules against what has actually gone out. Due items that
- * can't go now because of the clock (outside the recipient's hours, a daily
- * cap, a colleague emailed minutes ago) get a fresh slot; items held only by
- * the 2-minute gap or the hourly cap simply wait for the next tick.
+ * One pass of the send queue: consider overdue follow-ups, then every queued
+ * first email (due or not), then the other due follow-ups, and send AT MOST
+ * `maxSends` of them after checking the pacing rules against what has actually
+ * gone out (see the ordering comment inside). Due items that can't go now
+ * because of the clock (outside the recipient's hours; for first emails also a
+ * daily cap or a colleague emailed minutes ago) get a fresh slot; items held
+ * only by the 2-minute gap or the hourly cap simply wait for the next tick.
  *
  * Every send goes through the full checks: engagement guard (with the live
  * mailbox), duplicate-first-email refusal, verification, Gmail quota backoff.
@@ -659,7 +664,8 @@ export async function runSendTick(db: Db, opts: { maxSends?: number } = {}): Pro
   const release = await acquireSendLock(db);
   if (!release) return { ...out, busy: true, ...(await queueTail(db)) };
   try {
-    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
     type Row = {
       id: string;
       lead_id: string;
@@ -670,11 +676,23 @@ export async function runSendTick(db: Db, opts: { maxSends?: number } = {}): Pro
         | { location_region: string | null; location_country: string | null }[]
         | null;
     };
-    const [queuedRes, seqRes] = await Promise.all([
+    const cols = "id, lead_id, due:scheduled_for, contact:contacts(email), lead:leads(location_region, location_country)";
+    const [firstRes, laterRes, seqRes] = await Promise.all([
+      // Every queued first email, due or not (future ones may be pulled forward).
       db
         .from("outreach")
-        .select("id, lead_id, due:scheduled_for, contact:contacts(email), lead:leads(location_region, location_country)")
+        .select(cols)
         .eq("status", "queued")
+        .or("sequence_step.is.null,sequence_step.eq.0")
+        .not("scheduled_for", "is", null)
+        .order("scheduled_for", { ascending: true })
+        .limit(100),
+      // Queued outreach rows that are themselves follow-ups (step > 0), if any.
+      db
+        .from("outreach")
+        .select(cols)
+        .eq("status", "queued")
+        .gt("sequence_step", 0)
         .lte("scheduled_for", nowIso)
         .order("scheduled_for", { ascending: true })
         .limit(25),
@@ -684,18 +702,51 @@ export async function runSendTick(db: Db, opts: { maxSends?: number } = {}): Pro
         .eq("status", "active")
         .lte("next_due_at", nowIso)
         .order("next_due_at", { ascending: true })
-        .limit(25),
+        .limit(100),
     ]);
-    if (queuedRes.error) throw new Error(queuedRes.error.message);
+    if (firstRes.error) throw new Error(firstRes.error.message);
+    if (laterRes.error) throw new Error(laterRes.error.message);
     if (seqRes.error) throw new Error(seqRes.error.message);
-    const toItem = (kind: DueItem["kind"]) => (r: Row): DueItem => {
+    const toItem = (kind: DueItem["kind"], first: boolean) => (r: Row): DueItem => {
       const contact = Array.isArray(r.contact) ? (r.contact[0] ?? null) : r.contact;
-      return { kind, id: r.id, leadId: r.lead_id, due: r.due, email: contact?.email ?? null, tz: tzOfLead(r.lead) };
+      return {
+        kind,
+        id: r.id,
+        leadId: r.lead_id,
+        due: r.due,
+        email: contact?.email ?? null,
+        tz: tzOfLead(r.lead),
+        first,
+        pulled: first && Date.parse(r.due) > nowMs,
+      };
     };
+    const byDue = (a: DueItem, b: DueItem) => a.due.localeCompare(b.due);
+
+    // Priority order for this tick (one send per tick; the first candidate that
+    // passes the pacing checks goes out):
+    //  1. Overdue follow-ups: due and 3+ business days late (Mon-Fri days after
+    //     the due day through today, America/New_York; holidays not skipped).
+    //     Oldest first.
+    //  2. Every queued first email by scheduled_for, INCLUDING future slots:
+    //     a first email planned for a later day is pulled forward when today has
+    //     unused budget. Pulled-forward items get the same sendNowVerdict checks
+    //     (window, weekend, daily cap, org cap/spacing) but are never re-slotted
+    //     when they can't go; they just keep their planned slot.
+    //  3. The rest of the due follow-ups, oldest first.
+    // A due follow-up held by capacity (daily cap, org cap, org spacing) while
+    // inside the recipient's window is NOT moved to a new slot: moving it would
+    // reset its due time and it could never become "overdue" (starvation).
+    const firsts = ((firstRes.data ?? []) as unknown as Row[]).map(toItem("outreach", true));
+    const followups = [
+      ...((laterRes.data ?? []) as unknown as Row[]).map(toItem("outreach", false)),
+      ...((seqRes.data ?? []) as unknown as Row[]).map(toItem("followup", false)),
+    ].sort(byDue);
+    const isOverdue = (i: DueItem) => businessDaysLate(Date.parse(i.due), nowMs) >= 3;
     const due = [
-      ...((queuedRes.data ?? []) as unknown as Row[]).map(toItem("outreach")),
-      ...((seqRes.data ?? []) as unknown as Row[]).map(toItem("followup")),
-    ].sort((a, b) => a.due.localeCompare(b.due));
+      ...followups.filter(isOverdue),
+      ...firsts,
+      ...followups.filter((i) => !isOverdue(i)),
+    ];
     if (due.length === 0) return { ...out, ...(await queueTail(db)) };
 
     const ledger = await loadSendLedger(db);
@@ -708,7 +759,14 @@ export async function runSendTick(db: Db, opts: { maxSends?: number } = {}): Pro
       const verdict = sendNowVerdict(Date.now(), item.tz, orgKeys, ledger.sent);
 
       if (!verdict.ok) {
+        // Not due yet: never rewrite a planned slot just because it can't go now.
+        if (item.pulled) continue;
         if (verdict.action === "wait") {
+          out.waiting ??= verdict.reason;
+          continue;
+        }
+        // Capacity hold on a due follow-up: leave it due so lateness accrues.
+        if (!item.first && inSendWindow(Date.now(), item.tz)) {
           out.waiting ??= verdict.reason;
           continue;
         }
@@ -718,7 +776,7 @@ export async function runSendTick(db: Db, opts: { maxSends?: number } = {}): Pro
         continue;
       }
       if (sends >= maxSends) {
-        out.waiting ??= "One email per tick; the rest go out on the next ticks.";
+        if (!item.pulled) out.waiting ??= "One email per tick; the rest go out on the next ticks.";
         continue;
       }
 
@@ -788,13 +846,11 @@ export async function runSendTick(db: Db, opts: { maxSends?: number } = {}): Pro
 async function claimItem(db: Db, item: DueItem, nowIso: string): Promise<boolean> {
   const later = new Date(Date.now() + 60 * 60_000).toISOString();
   if (item.kind === "outreach") {
-    const { data } = await db
-      .from("outreach")
-      .update({ scheduled_for: later })
-      .eq("id", item.id)
-      .eq("status", "queued")
-      .lte("scheduled_for", nowIso)
-      .select("id");
+    const q = db.from("outreach").update({ scheduled_for: later }).eq("id", item.id).eq("status", "queued");
+    // A pulled-forward first email is claimed while its slot is still ahead.
+    const { data } = await (item.pulled ? q.gt("scheduled_for", nowIso) : q.lte("scheduled_for", nowIso)).select(
+      "id",
+    );
     return Boolean(data && data.length);
   }
   const { data } = await createAdminClient()

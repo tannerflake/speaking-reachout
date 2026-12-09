@@ -124,6 +124,26 @@ export function dayKey(t: number, tz: string): string {
   return `${p.year}-${String(p.month).padStart(2, "0")}-${String(p.day).padStart(2, "0")}`;
 }
 
+/**
+ * How many business days late something due at `dueMs` is at `nowMs`: the
+ * Mon-Fri days d with dueDay < d <= today, by the calendar in New York.
+ * Holidays are not skipped. Due Fri, now the next Wed => 3.
+ */
+export function businessDaysLate(dueMs: number, nowMs: number): number {
+  const tz = "America/New_York";
+  const today = dayKey(nowMs, tz);
+  const p = zonedParts(dueMs, tz);
+  let late = 0;
+  // Pure calendar arithmetic on the ET date; capped so bad data can't spin.
+  for (let i = 1; i <= 366; i += 1) {
+    const d = new Date(Date.UTC(p.year, p.month - 1, p.day + i));
+    if (d.toISOString().slice(0, 10) > today) break;
+    const wd = d.getUTCDay();
+    if (wd !== 0 && wd !== 6) late += 1;
+  }
+  return late;
+}
+
 // --- Holidays ------------------------------------------------------------------
 
 /** nth weekday (0=Sun) of a month; n = -1 for the last one. */
